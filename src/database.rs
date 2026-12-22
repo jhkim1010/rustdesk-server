@@ -64,6 +64,7 @@ impl Database {
         let _ = pool.get().await?; // test
         let db = Database { pool };
         db.create_tables().await?;
+        db.create_subscription_table().await?;
         Ok(db)
     }
 
@@ -141,6 +142,73 @@ impl Database {
         .await?;
         Ok(())
     }
+
+    // TtokTtok: paid subscriptions. Runtime queries (not query!) so the
+    // compile-time schema in db_v2.sqlite3 does not need this table.
+    pub async fn create_subscription_table(&self) -> ResultType<()> {
+        sqlx::query(
+            "create table if not exists subscription (
+                id varchar(100) primary key not null,
+                uuid blob,
+                expires_at integer not null default 0,
+                lifetime integer not null default 0,
+                note varchar(300),
+                updated_at datetime not null default(current_timestamp)
+            )",
+        )
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        sqlx::query("create index if not exists index_subscription_uuid on subscription (uuid)")
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    /// Subscription facts for a device, looked up by its ID, the same ID
+    /// without the TtokTtok "t" prefix, and the device uuid behind either.
+    /// Returns None when no peer with that ID was ever registered.
+    pub async fn subscription_facts(&self, id: &str) -> ResultType<Option<SubscriptionFacts>> {
+        let bare = id.strip_prefix('t').unwrap_or(id);
+        let mut conn = self.pool.get().await?;
+        let first_seen: Option<(Option<i64>,)> = sqlx::query_as(
+            "select min(cast(strftime('%s', p2.created_at) as integer))
+             from peer p1 join peer p2 on p2.uuid = p1.uuid
+             where p1.id in (?, ?)",
+        )
+        .bind(id)
+        .bind(bare)
+        .fetch_optional(conn.deref_mut())
+        .await?;
+        let first_seen = match first_seen.and_then(|r| r.0) {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "select max(lifetime), max(expires_at) from subscription
+             where id in (?, ?)
+                or uuid in (select uuid from peer where id in (?, ?))",
+        )
+        .bind(id)
+        .bind(bare)
+        .bind(id)
+        .bind(bare)
+        .fetch_optional(conn.deref_mut())
+        .await?;
+        let (lifetime, expires_at) = row.unwrap_or((None, None));
+        Ok(Some(SubscriptionFacts {
+            first_seen,
+            lifetime: lifetime.unwrap_or(0) != 0,
+            expires_at: expires_at.unwrap_or(0),
+        }))
+    }
+}
+
+pub struct SubscriptionFacts {
+    /// Unix seconds when this device (uuid) first registered.
+    pub first_seen: i64,
+    pub lifetime: bool,
+    /// Unix seconds; 0 when never paid.
+    pub expires_at: i64,
 }
 
 #[cfg(test)]

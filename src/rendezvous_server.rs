@@ -598,6 +598,9 @@ impl RendezvousServer {
                         );
                         return false;
                     }
+                    if crate::subscription::refusal(&self.pm.db, &rf.id).await.is_some() {
+                        return false;
+                    }
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
@@ -797,6 +800,14 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        if let Some(text) = crate::subscription::refusal(&self.pm.db, &ph.id).await {
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                other_failure: text,
                 ..Default::default()
             });
             return Ok((msg_out, None));
